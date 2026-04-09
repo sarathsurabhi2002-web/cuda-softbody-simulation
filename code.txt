@@ -1,0 +1,608 @@
+%%writefile softbody_benchmark.cu
+#include <cuda_runtime.h>
+#include <device_launch_parameters.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <vector>
+#include <string>
+#include <chrono>
+#include <iostream>
+#include <iomanip>
+#include <algorithm>
+
+#define CUDA_CHECK(x) do { \
+    cudaError_t err = (x); \
+    if (err != cudaSuccess) { \
+        std::cerr << "CUDA Error: " << cudaGetErrorString(err) \
+                  << " at " << __FILE__ << ":" << __LINE__ << std::endl; \
+        std::exit(1); \
+    } \
+} while(0)
+
+__host__ __device__ inline float2 make_f2(float x, float y) {
+    return make_float2(x, y);
+}
+
+__host__ __device__ inline float2 add2(float2 a, float2 b) {
+    return make_f2(a.x + b.x, a.y + b.y);
+}
+
+__host__ __device__ inline float2 sub2(float2 a, float2 b) {
+    return make_f2(a.x - b.x, a.y - b.y);
+}
+
+__host__ __device__ inline float2 mul2(float2 a, float s) {
+    return make_f2(a.x * s, a.y * s);
+}
+
+__host__ __device__ inline float len2(float2 a) {
+    return sqrtf(a.x * a.x + a.y * a.y);
+}
+
+__host__ __device__ inline int idx2d(int r, int c, int cols) {
+    return r * cols + c;
+}
+
+__host__ __device__ inline bool isPinned(int idx, int cols) {
+    return (idx == 0 || idx == cols - 1);
+}
+
+struct Params {
+    int rows = 64;
+    int cols = 64;
+    int steps = 1000;
+    float dt = 0.005f;
+    float spacing = 0.02f;
+    float k = 120.0f;
+    float damping = 0.995f;
+    float gravity = -9.8f;
+    float dragAmp = 0.08f;
+    float dragOmega = 0.08f;
+};
+
+enum Mode {
+    MODE_CPU,
+    MODE_GPU,
+    MODE_ALL
+};
+
+enum GpuVariant {
+    GPU_GLOBAL,
+    GPU_TEXTURE,
+    GPU_SHARED
+};
+
+__host__ __device__ inline float2 springContribution(float2 pi, float2 pj, float restLen, float k) {
+    float2 d = sub2(pj, pi);
+    float L = len2(d);
+    if (L < 1e-7f) return make_f2(0.0f, 0.0f);
+    float2 dir = mul2(d, 1.0f / L);
+    float f = k * (L - restLen);
+    return mul2(dir, f);
+}
+
+__global__ void resetForcesKernel(
+    const float2* vel,
+    float2* force,
+    int n,
+    float gravity)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+
+    force[i].x = -0.02f * vel[i].x;
+    force[i].y = gravity - 0.02f * vel[i].y;
+}
+
+__global__ void springForcesGlobalKernel(
+    const float2* pos,
+    float2* force,
+    int rows,
+    int cols,
+    float restLen,
+    float k)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = rows * cols;
+    if (tid >= n) return;
+
+    int r = tid / cols;
+    int c = tid % cols;
+
+    float2 pi = pos[tid];
+    float2 f = force[tid];
+
+    if (r > 0)         f = add2(f, springContribution(pi, pos[idx2d(r - 1, c, cols)], restLen, k));
+    if (r < rows - 1)  f = add2(f, springContribution(pi, pos[idx2d(r + 1, c, cols)], restLen, k));
+    if (c > 0)         f = add2(f, springContribution(pi, pos[idx2d(r, c - 1, cols)], restLen, k));
+    if (c < cols - 1)  f = add2(f, springContribution(pi, pos[idx2d(r, c + 1, cols)], restLen, k));
+
+    force[tid] = f;
+}
+
+__global__ void springForcesTextureKernel(
+    cudaTextureObject_t texObj,
+    float2* force,
+    int rows,
+    int cols,
+    float restLen,
+    float k)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = rows * cols;
+    if (tid >= n) return;
+
+    int r = tid / cols;
+    int c = tid % cols;
+
+    float2 pi = tex1Dfetch<float2>(texObj, tid);
+    float2 f = force[tid];
+
+    if (r > 0)
+        f = add2(f, springContribution(pi, tex1Dfetch<float2>(texObj, idx2d(r - 1, c, cols)), restLen, k));
+    if (r < rows - 1)
+        f = add2(f, springContribution(pi, tex1Dfetch<float2>(texObj, idx2d(r + 1, c, cols)), restLen, k));
+    if (c > 0)
+        f = add2(f, springContribution(pi, tex1Dfetch<float2>(texObj, idx2d(r, c - 1, cols)), restLen, k));
+    if (c < cols - 1)
+        f = add2(f, springContribution(pi, tex1Dfetch<float2>(texObj, idx2d(r, c + 1, cols)), restLen, k));
+
+    force[tid] = f;
+}
+
+__global__ void springForcesSharedKernel(
+    const float2* pos,
+    float2* force,
+    int rows,
+    int cols,
+    float restLen,
+    float k)
+{
+    int tx = threadIdx.x;
+    int ty = threadIdx.y;
+
+    int c = blockIdx.x * blockDim.x + tx;
+    int r = blockIdx.y * blockDim.y + ty;
+
+    int tileW = blockDim.x + 2;
+    int lx = tx + 1;
+    int ly = ty + 1;
+
+    extern __shared__ float2 tile[];
+
+    auto tileAt = [&](int y, int x) -> float2& {
+        return tile[y * tileW + x];
+    };
+
+    float2 zero = make_f2(0.0f, 0.0f);
+
+    if (r < rows && c < cols) tileAt(ly, lx) = pos[idx2d(r, c, cols)];
+    else tileAt(ly, lx) = zero;
+
+    if (tx == 0) {
+        if (c > 0 && r < rows) tileAt(ly, 0) = pos[idx2d(r, c - 1, cols)];
+        else tileAt(ly, 0) = zero;
+    }
+    if (tx == blockDim.x - 1) {
+        if (c + 1 < cols && r < rows) tileAt(ly, lx + 1) = pos[idx2d(r, c + 1, cols)];
+        else tileAt(ly, lx + 1) = zero;
+    }
+    if (ty == 0) {
+        if (r > 0 && c < cols) tileAt(0, lx) = pos[idx2d(r - 1, c, cols)];
+        else tileAt(0, lx) = zero;
+    }
+    if (ty == blockDim.y - 1) {
+        if (r + 1 < rows && c < cols) tileAt(ly + 1, lx) = pos[idx2d(r + 1, c, cols)];
+        else tileAt(ly + 1, lx) = zero;
+    }
+
+    __syncthreads();
+
+    if (r >= rows || c >= cols) return;
+
+    int tid = idx2d(r, c, cols);
+    float2 pi = tileAt(ly, lx);
+    float2 f = force[tid];
+
+    if (r > 0)        f = add2(f, springContribution(pi, tileAt(ly - 1, lx), restLen, k));
+    if (r < rows - 1) f = add2(f, springContribution(pi, tileAt(ly + 1, lx), restLen, k));
+    if (c > 0)        f = add2(f, springContribution(pi, tileAt(ly, lx - 1), restLen, k));
+    if (c < cols - 1) f = add2(f, springContribution(pi, tileAt(ly, lx + 1), restLen, k));
+
+    force[tid] = f;
+}
+
+__global__ void integrateKernel(
+    float2* pos,
+    float2* vel,
+    const float2* force,
+    int rows,
+    int cols,
+    float dt,
+    float damping)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = rows * cols;
+    if (tid >= n) return;
+
+    if (isPinned(tid, cols)) {
+        vel[tid] = make_f2(0.0f, 0.0f);
+        return;
+    }
+
+    vel[tid] = add2(vel[tid], mul2(force[tid], dt));
+    vel[tid] = mul2(vel[tid], damping);
+    pos[tid] = add2(pos[tid], mul2(vel[tid], dt));
+}
+
+__global__ void applyInteractionKernel(
+    float2* pos,
+    float2* vel,
+    int rows,
+    int cols,
+    int step,
+    int stepBegin,
+    int stepEnd,
+    float spacing,
+    float dragAmp,
+    float dragOmega)
+{
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        int dragIdx = idx2d(rows / 2, cols / 2, cols);
+
+        if (step >= stepBegin && step <= stepEnd) {
+            int r = rows / 2;
+            int c = cols / 2;
+            float baseX = c * spacing;
+            float baseY = -r * spacing;
+
+            pos[dragIdx].x = baseX + dragAmp * sinf(dragOmega * step);
+            pos[dragIdx].y = baseY - 0.5f * dragAmp;
+            vel[dragIdx] = make_f2(0.0f, 0.0f);
+        }
+
+        pos[0] = make_f2(0.0f, 0.0f);
+        pos[cols - 1] = make_f2((cols - 1) * spacing, 0.0f);
+        vel[0] = make_f2(0.0f, 0.0f);
+        vel[cols - 1] = make_f2(0.0f, 0.0f);
+    }
+}
+
+// ================= CPU =================
+
+std::vector<float2> initialPositions(const Params& p) {
+    int n = p.rows * p.cols;
+    std::vector<float2> pos(n);
+
+    for (int r = 0; r < p.rows; r++) {
+        for (int c = 0; c < p.cols; c++) {
+            pos[idx2d(r, c, p.cols)] = make_f2(c * p.spacing, -r * p.spacing);
+        }
+    }
+    return pos;
+}
+
+void cpuStep(
+    std::vector<float2>& pos,
+    std::vector<float2>& vel,
+    const Params& p,
+    int step)
+{
+    int n = p.rows * p.cols;
+    std::vector<float2> force(n, make_f2(0.0f, 0.0f));
+
+    for (int i = 0; i < n; i++) {
+        force[i].x = -0.02f * vel[i].x;
+        force[i].y = p.gravity - 0.02f * vel[i].y;
+    }
+
+    for (int r = 0; r < p.rows; r++) {
+        for (int c = 0; c < p.cols; c++) {
+            int id = idx2d(r, c, p.cols);
+            float2 pi = pos[id];
+
+            if (r > 0)          force[id] = add2(force[id], springContribution(pi, pos[idx2d(r - 1, c, p.cols)], p.spacing, p.k));
+            if (r < p.rows - 1) force[id] = add2(force[id], springContribution(pi, pos[idx2d(r + 1, c, p.cols)], p.spacing, p.k));
+            if (c > 0)          force[id] = add2(force[id], springContribution(pi, pos[idx2d(r, c - 1, p.cols)], p.spacing, p.k));
+            if (c < p.cols - 1) force[id] = add2(force[id], springContribution(pi, pos[idx2d(r, c + 1, p.cols)], p.spacing, p.k));
+        }
+    }
+
+    for (int i = 0; i < n; i++) {
+        if (isPinned(i, p.cols)) {
+            vel[i] = make_f2(0.0f, 0.0f);
+            continue;
+        }
+
+        vel[i] = add2(vel[i], mul2(force[i], p.dt));
+        vel[i] = mul2(vel[i], p.damping);
+        pos[i] = add2(pos[i], mul2(vel[i], p.dt));
+    }
+
+    int dragIdx = idx2d(p.rows / 2, p.cols / 2, p.cols);
+    int stepBegin = p.steps / 5;
+    int stepEnd   = 2 * p.steps / 5;
+
+    if (step >= stepBegin && step <= stepEnd) {
+        int r = p.rows / 2;
+        int c = p.cols / 2;
+        float baseX = c * p.spacing;
+        float baseY = -r * p.spacing;
+
+        pos[dragIdx].x = baseX + p.dragAmp * sinf(p.dragOmega * step);
+        pos[dragIdx].y = baseY - 0.5f * p.dragAmp;
+        vel[dragIdx] = make_f2(0.0f, 0.0f);
+    }
+
+    pos[0] = make_f2(0.0f, 0.0f);
+    pos[p.cols - 1] = make_f2((p.cols - 1) * p.spacing, 0.0f);
+    vel[0] = make_f2(0.0f, 0.0f);
+    vel[p.cols - 1] = make_f2(0.0f, 0.0f);
+}
+
+std::vector<float2> runCPU(const Params& p, double& timeMs) {
+    auto pos = initialPositions(p);
+    std::vector<float2> vel(p.rows * p.cols, make_f2(0.0f, 0.0f));
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+    for (int s = 0; s < p.steps; s++) {
+        cpuStep(pos, vel, p, s);
+    }
+    auto t1 = std::chrono::high_resolution_clock::now();
+
+    timeMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return pos;
+}
+
+// ================= GPU =================
+
+std::vector<float2> runGPU(const Params& p, GpuVariant mode, double& timeMs) {
+    int n = p.rows * p.cols;
+
+    std::vector<float2> h_pos = initialPositions(p);
+    std::vector<float2> h_vel(n, make_f2(0.0f, 0.0f));
+
+    float2* d_pos = nullptr;
+    float2* d_vel = nullptr;
+    float2* d_force = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_pos, n * sizeof(float2)));
+    CUDA_CHECK(cudaMalloc(&d_vel, n * sizeof(float2)));
+    CUDA_CHECK(cudaMalloc(&d_force, n * sizeof(float2)));
+
+    CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), n * sizeof(float2), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_vel, h_vel.data(), n * sizeof(float2), cudaMemcpyHostToDevice));
+
+    int threads1D = 256;
+    int blocks1D = (n + threads1D - 1) / threads1D;
+
+    dim3 block2D(16, 16);
+    dim3 grid2D((p.cols + block2D.x - 1) / block2D.x,
+                (p.rows + block2D.y - 1) / block2D.y);
+    size_t shmemBytes = (block2D.x + 2) * (block2D.y + 2) * sizeof(float2);
+
+    cudaTextureObject_t texObj = 0;
+    if (mode == GPU_TEXTURE) {
+        cudaResourceDesc resDesc = {};
+        resDesc.resType = cudaResourceTypeLinear;
+        resDesc.res.linear.devPtr = d_pos;
+        resDesc.res.linear.desc = cudaCreateChannelDesc<float2>();
+        resDesc.res.linear.sizeInBytes = n * sizeof(float2);
+
+        cudaTextureDesc texDesc = {};
+        texDesc.readMode = cudaReadModeElementType;
+
+        CUDA_CHECK(cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
+    }
+
+    int stepBegin = p.steps / 5;
+    int stepEnd   = 2 * p.steps / 5;
+
+    cudaEvent_t e0, e1;
+    CUDA_CHECK(cudaEventCreate(&e0));
+    CUDA_CHECK(cudaEventCreate(&e1));
+    CUDA_CHECK(cudaEventRecord(e0));
+
+    for (int s = 0; s < p.steps; s++) {
+        resetForcesKernel<<<blocks1D, threads1D>>>(d_vel, d_force, n, p.gravity);
+
+        if (mode == GPU_GLOBAL) {
+            springForcesGlobalKernel<<<blocks1D, threads1D>>>(d_pos, d_force, p.rows, p.cols, p.spacing, p.k);
+        } else if (mode == GPU_TEXTURE) {
+            springForcesTextureKernel<<<blocks1D, threads1D>>>(texObj, d_force, p.rows, p.cols, p.spacing, p.k);
+        } else if (mode == GPU_SHARED) {
+            springForcesSharedKernel<<<grid2D, block2D, shmemBytes>>>(d_pos, d_force, p.rows, p.cols, p.spacing, p.k);
+        }
+
+        integrateKernel<<<blocks1D, threads1D>>>(d_pos, d_vel, d_force, p.rows, p.cols, p.dt, p.damping);
+
+        applyInteractionKernel<<<1, 1>>>(
+            d_pos, d_vel, p.rows, p.cols, s,
+            stepBegin, stepEnd,
+            p.spacing, p.dragAmp, p.dragOmega
+        );
+    }
+
+    CUDA_CHECK(cudaEventRecord(e1));
+    CUDA_CHECK(cudaEventSynchronize(e1));
+
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+    timeMs = ms;
+
+    CUDA_CHECK(cudaMemcpy(h_pos.data(), d_pos, n * sizeof(float2), cudaMemcpyDeviceToHost));
+
+    if (mode == GPU_TEXTURE) {
+        CUDA_CHECK(cudaDestroyTextureObject(texObj));
+    }
+
+    CUDA_CHECK(cudaFree(d_pos));
+    CUDA_CHECK(cudaFree(d_vel));
+    CUDA_CHECK(cudaFree(d_force));
+    CUDA_CHECK(cudaEventDestroy(e0));
+    CUDA_CHECK(cudaEventDestroy(e1));
+
+    return h_pos;
+}
+
+// ================= Metrics =================
+
+double rmsePos(const std::vector<float2>& a, const std::vector<float2>& b) {
+    double acc = 0.0;
+    for (size_t i = 0; i < a.size(); i++) {
+        double dx = double(a[i].x) - double(b[i].x);
+        double dy = double(a[i].y) - double(b[i].y);
+        acc += dx * dx + dy * dy;
+    }
+    return std::sqrt(acc / double(a.size()));
+}
+
+double maxDisp(const std::vector<float2>& initPos, const std::vector<float2>& finalPos) {
+    double md = 0.0;
+    for (size_t i = 0; i < initPos.size(); i++) {
+        double dx = double(finalPos[i].x) - double(initPos[i].x);
+        double dy = double(finalPos[i].y) - double(initPos[i].y);
+        md = std::max(md, std::sqrt(dx * dx + dy * dy));
+    }
+    return md;
+}
+
+void printMetrics(
+    const std::string& label,
+    const Params& p,
+    double cpuMs,
+    double runMs,
+    const std::vector<float2>& initPos,
+    const std::vector<float2>& cpuFinal,
+    const std::vector<float2>& testFinal)
+{
+    double speedup = cpuMs / runMs;
+    double rmse = rmsePos(cpuFinal, testFinal);
+    double md = maxDisp(initPos, testFinal);
+    double updatesPerSec = (double(p.rows) * p.cols * p.steps) / (runMs / 1000.0);
+
+    std::cout << "------------------------------------------------------------\n";
+    std::cout << "Mode                : " << label << "\n";
+    std::cout << "Grid                : " << p.rows << " x " << p.cols << "\n";
+    std::cout << "Particles           : " << p.rows * p.cols << "\n";
+    std::cout << "Steps               : " << p.steps << "\n";
+    std::cout << "k                   : " << p.k << "\n";
+    std::cout << "damping             : " << p.damping << "\n";
+    std::cout << "dragAmp             : " << p.dragAmp << "\n";
+    std::cout << "dragOmega           : " << p.dragOmega << "\n";
+    std::cout << "Total time (ms)     : " << std::fixed << std::setprecision(4) << runMs << "\n";
+    std::cout << "Avg ms / step       : " << (runMs / p.steps) << "\n";
+    std::cout << "Speedup vs CPU      : " << speedup << "\n";
+    std::cout << "RMSE vs CPU final   : " << rmse << "\n";
+    std::cout << "Max displacement    : " << md << "\n";
+    std::cout << "Particle updates/s  : " << updatesPerSec << "\n";
+}
+
+void printGpuOnlyMetrics(
+    const std::string& label,
+    const Params& p,
+    double runMs,
+    const std::vector<float2>& initPos,
+    const std::vector<float2>& finalPos)
+{
+    double md = maxDisp(initPos, finalPos);
+    double updatesPerSec = (double(p.rows) * p.cols * p.steps) / (runMs / 1000.0);
+
+    std::cout << "------------------------------------------------------------\n";
+    std::cout << "Mode                : " << label << "\n";
+    std::cout << "Grid                : " << p.rows << " x " << p.cols << "\n";
+    std::cout << "Particles           : " << p.rows * p.cols << "\n";
+    std::cout << "Steps               : " << p.steps << "\n";
+    std::cout << "k                   : " << p.k << "\n";
+    std::cout << "damping             : " << p.damping << "\n";
+    std::cout << "dragAmp             : " << p.dragAmp << "\n";
+    std::cout << "dragOmega           : " << p.dragOmega << "\n";
+    std::cout << "Total time (ms)     : " << std::fixed << std::setprecision(4) << runMs << "\n";
+    std::cout << "Avg ms / step       : " << (runMs / p.steps) << "\n";
+    std::cout << "Max displacement    : " << md << "\n";
+    std::cout << "Particle updates/s  : " << updatesPerSec << "\n";
+}
+
+Mode parseMode(const std::string& s) {
+    if (s == "cpu") return MODE_CPU;
+    if (s == "gpu") return MODE_GPU;
+    return MODE_ALL;
+}
+
+int main(int argc, char** argv) {
+    Params p;
+    std::string modeStr = "all";
+
+    if (argc >= 2) modeStr = argv[1];
+    if (argc >= 4) {
+        p.rows = std::atoi(argv[2]);
+        p.cols = std::atoi(argv[3]);
+    }
+    if (argc >= 5) p.steps = std::atoi(argv[4]);
+    if (argc >= 6) p.k = std::atof(argv[5]);
+    if (argc >= 7) p.damping = std::atof(argv[6]);
+    if (argc >= 8) p.dragAmp = std::atof(argv[7]);
+    if (argc >= 9) p.dragOmega = std::atof(argv[8]);
+
+    Mode mode = parseMode(modeStr);
+    auto initPos = initialPositions(p);
+
+    if (mode == MODE_CPU) {
+        double cpuMs = 0.0;
+        auto cpuFinal = runCPU(p, cpuMs);
+        printMetrics("CPU baseline", p, cpuMs, cpuMs, initPos, cpuFinal, cpuFinal);
+        return 0;
+    }
+
+    if (mode == MODE_GPU) {
+        {
+            double ms = 0.0;
+            auto out = runGPU(p, GPU_GLOBAL, ms);
+            printGpuOnlyMetrics("GPU global / no sync", p, ms, initPos, out);
+        }
+
+        {
+            double ms = 0.0;
+            auto out = runGPU(p, GPU_TEXTURE, ms);
+            printGpuOnlyMetrics("GPU texture / no sync", p, ms, initPos, out);
+        }
+
+        {
+            double ms = 0.0;
+            auto out = runGPU(p, GPU_SHARED, ms);
+            printGpuOnlyMetrics("GPU shared / with sync", p, ms, initPos, out);
+        }
+
+        return 0;
+    }
+
+    if (mode == MODE_ALL) {
+        double cpuMs = 0.0;
+        auto cpuFinal = runCPU(p, cpuMs);
+        printMetrics("CPU baseline", p, cpuMs, cpuMs, initPos, cpuFinal, cpuFinal);
+
+        {
+            double ms = 0.0;
+            auto out = runGPU(p, GPU_GLOBAL, ms);
+            printMetrics("GPU global / no sync", p, cpuMs, ms, initPos, cpuFinal, out);
+        }
+
+        {
+            double ms = 0.0;
+            auto out = runGPU(p, GPU_TEXTURE, ms);
+            printMetrics("GPU texture / no sync", p, cpuMs, ms, initPos, cpuFinal, out);
+        }
+
+        {
+            double ms = 0.0;
+            auto out = runGPU(p, GPU_SHARED, ms);
+            printMetrics("GPU shared / with sync", p, cpuMs, ms, initPos, cpuFinal, out);
+        }
+
+        return 0;
+    }
+
+    return 0;
+}
